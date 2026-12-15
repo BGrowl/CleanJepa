@@ -129,3 +129,40 @@ def test_example_cli_parser() -> None:
     for sub in ("train-jepa", "train-adapter", "eval", "render"):
         args = parser.parse_args([sub, "--microduck-rl", "/tmp/microduck_rl"])
         assert args.cmd == sub
+
+
+def test_ice_soccer_body_frame_and_phase_features() -> None:
+    """ball_in_body_frame rotates world offsets by exact yaw, and extra_dims=1 zero-inits cleanly."""
+    soccer_path = EXAMPLE_PATH.with_name("microduck_ice_soccer.py")
+    spec = importlib.util.spec_from_file_location("microduck_ice_soccer", soccer_path)
+    assert spec is not None and spec.loader is not None
+    soccer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(soccer)
+
+    # Robot at (1, 2) facing +90 deg (+y world); ball at (1, 3) is +1.0 m straight ahead in body frame.
+    c45 = 0.5**0.5
+    robot_xy = torch.tensor([[1.0, 2.0], [0.0, 0.0]])
+    quat = torch.tensor([[c45, 0.0, 0.0, c45], [1.0, 0.0, 0.0, 0.0]])
+    ball_xy = torch.tensor([[1.0, 3.0], [0.092, -0.042]])
+    dx, dy = soccer.ball_in_body_frame(robot_xy, quat, ball_xy)
+    torch.testing.assert_close(dx, torch.tensor([1.0, 0.092]), atol=1e-5, rtol=0.0)
+    torch.testing.assert_close(dy, torch.tensor([0.0, -0.042]), atol=1e-5, rtol=0.0)
+
+    mod = _load_example_module()
+    pol = mod.JEPAResidualPolicy(obs_dim=12, embed_dim=8, num_leg_joints=10, hidden_dim=32, extra_dims=1)
+    feat = mod.JEPAResidualPolicy.build_features(
+        torch.randn(3, 12),
+        torch.randn(3, 8),
+        torch.randn(3, 8),
+        torch.ones(3),
+        torch.ones(3),
+        extra=torch.tensor([False, True, False]),
+    )
+    assert feat.shape == (3, 12 + 16 + 3)
+    mean, _, _ = pol(feat)
+    torch.testing.assert_close(mean, torch.zeros(3, 10), atol=0.0, rtol=0.0)
+
+    parser = soccer.build_parser()
+    for sub in ("train-soccer", "eval", "render"):
+        args = parser.parse_args([sub, "--microduck-rl", "/tmp/microduck_rl"])
+        assert args.cmd == sub

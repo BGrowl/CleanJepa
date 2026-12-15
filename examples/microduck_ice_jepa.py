@@ -227,10 +227,12 @@ class JEPAResidualPolicy(nn.Module):
         num_leg_joints: int = 10,
         hidden_dim: int = 128,
         max_delta: float = 0.45,
+        extra_dims: int = 0,
     ):
         super().__init__()
-        in_dim = obs_dim + 2 * embed_dim + 2  # [obs_norm, z_cur, err_vec, S_t, s_ema]
+        in_dim = obs_dim + 2 * embed_dim + 2 + extra_dims  # [obs_norm, z_cur, err_vec, S_t, s_ema, *extra]
         self.max_delta = float(max_delta)
+        self.extra_dims = int(extra_dims)
         self.actor_net = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -266,18 +268,19 @@ class JEPAResidualPolicy(nn.Module):
         err_vec: torch.Tensor,
         surprise: torch.Tensor,
         surprise_ema: torch.Tensor,
+        extra: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Pack sidecar signals into policy input `(B, obs_dim + 2 * D + 2)`."""
-        return torch.cat(
-            [
-                obs_norm,
-                z_cur,
-                err_vec,
-                surprise[:, None].clamp(0.0, 6.0),
-                surprise_ema[:, None].clamp(0.0, 6.0),
-            ],
-            dim=-1,
-        )
+        """Pack sidecar signals into policy input `(B, obs_dim + 2 * D + 2 [+ extra_dims])`."""
+        parts = [
+            obs_norm,
+            z_cur,
+            err_vec,
+            surprise[:, None].clamp(0.0, 6.0),
+            surprise_ema[:, None].clamp(0.0, 6.0),
+        ]
+        if extra is not None:
+            parts.append(extra.float() if extra.ndim == 2 else extra[:, None].float())
+        return torch.cat(parts, dim=-1)
 
     def forward(self, feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute residual action mean, std, and state value: `(B, F) -> (B, L), (B, L), (B,)`."""
