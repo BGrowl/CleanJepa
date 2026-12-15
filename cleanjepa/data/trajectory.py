@@ -5,7 +5,9 @@ Files come from `resolve_data` (`cleanjepa.data.hub`): a local path or a dataset
 
 from __future__ import annotations
 
+import os
 from collections.abc import Collection, Hashable, Iterable, Mapping
+from typing import Any
 
 import numpy as np
 import torch
@@ -124,6 +126,7 @@ class HDF5TrajectoryDataset(Dataset):
         self.return_uint8 = return_uint8
         self.prev_action = prev_action
         self._file = None
+        self._pid: int | None = None
 
         with h5py.File(path, "r") as f:
             ep_key = "episode_idx" if "episode_idx" in f else "ep_idx"
@@ -155,12 +158,18 @@ class HDF5TrajectoryDataset(Dataset):
         self.std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
 
     def _open(self):
-        if self._file is None:
+        pid = os.getpid()
+        if self._file is None or self._pid != pid:
             import h5py
             import hdf5plugin  # noqa: F401
 
             self._file = h5py.File(self.path, "r")
+            self._pid = pid
         return self._file
+
+    def __getstate__(self) -> dict[str, Any]:
+        # An open h5py handle cannot be pickled; a copy sent to a spawned worker reopens the file.
+        return {**self.__dict__, "_file": None, "_pid": None}
 
     def __len__(self) -> int:
         return len(self.indices)

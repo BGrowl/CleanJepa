@@ -629,27 +629,6 @@ def main() -> None:
         predictor_head=args.predictor_head,
     ).to(device)
 
-    if args.frozen_cache_dir:
-        # Cache the readout, not the adapter state: adapter/predictor settings can change without
-        # invalidating the encoder features.
-        cache_key = frozen_cache_key(
-            model, data_fingerprint, train_eps, len(dataset), hdf5["num_steps"], vars(args)
-        )
-        if main_rank:
-            build_frozen_feature_cache(
-                model, dataset, args.frozen_cache_dir, cache_key,
-                batch_size=min(args.batch_size, 32), num_workers=args.num_workers,
-                device=device, log_every=50,
-            )  # fmt: skip
-        if world_size > 1:
-            dist.barrier()
-        dataset = FrozenFeatureDataset(dataset, args.frozen_cache_dir, cache_key)
-        loader = make_train_loader(
-            dataset, rank_batch, rank, world_size, shuffle_rng, args.num_workers,
-            device.type == "cuda", args.splitjepa,
-        )  # fmt: skip
-        sampler = loader.sampler
-
     if args.reg == "sigreg":
         reg_fn = SIGReg(token_mode=args.sigreg_token_mode, quadrature=args.sigreg_quadrature).to(device)
     elif args.reg == "rdmreg":
@@ -721,6 +700,28 @@ def main() -> None:
         global_step = int(ckpt.get("global_step", (start_epoch - 1) * len(loader)))
         if main_rank:
             print(f"[CleanJepa] resumed from {args.resume} (next epoch={start_epoch}, global_step={global_step})")
+
+    if args.frozen_cache_dir:
+        # Cache the readout, not the adapter state: adapter/predictor settings can change without
+        # invalidating the encoder features. Run after --resume (and before --compile) so the cache
+        # key and cached features match the resumed checkpoint's encoder weights, not fresh init.
+        cache_key = frozen_cache_key(
+            model, data_fingerprint, train_eps, len(dataset), hdf5["num_steps"], vars(args)
+        )
+        if main_rank:
+            build_frozen_feature_cache(
+                model, dataset, args.frozen_cache_dir, cache_key,
+                batch_size=min(args.batch_size, 32), num_workers=args.num_workers,
+                device=device, log_every=50,
+            )  # fmt: skip
+        if world_size > 1:
+            dist.barrier()
+        dataset = FrozenFeatureDataset(dataset, args.frozen_cache_dir, cache_key)
+        loader = make_train_loader(
+            dataset, rank_batch, rank, world_size, shuffle_rng, args.num_workers,
+            device.type == "cuda", args.splitjepa,
+        )  # fmt: skip
+        sampler = loader.sampler
 
     if args.compile != "none":
         # Compile only after --resume: checkpoints store clean keys, but compiled modules prefix theirs

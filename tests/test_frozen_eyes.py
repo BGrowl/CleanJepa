@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import pickle
 import sys
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from helpers import (
     _toy_h5,
     _train,
 )
+from torch.utils.data import DataLoader
 
 from cleanjepa import (
     FrozenEyesAdapter,
@@ -27,6 +30,7 @@ from cleanjepa import (
     build_frozen_feature_cache,
     from_pretrained,
     frozen_cache_key,
+    gpu_normalize_pixels,
 )
 from cleanjepa.checkpoint import load_world_model, save_world_model
 from cleanjepa.configs import WorldModelConfig, load_config
@@ -395,3 +399,222 @@ def test_frozen_eyes_planning_rollout_with_eval_plan(monkeypatch, tmp_path):
     result = json.loads(out.read_text())
     assert result["metrics"]["success_rate"] >= 0.0
     assert result["config"]["env"] == "toy"
+
+
+def test_frozen_eyes_uint8_hdf5_workers_cache_matches_online(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    from cleanjepa.data import HDF5TrajectoryDataset
+
+    # Store 16x16 raw uint8 frames while training at img_size=28 so the cache path exercises
+    # uint8 normalization, bilinear resizing, and worker reads over a real HDF5 file.
+    path = _toy_h5(tmp_path / "uint8_16.h5", episodes=6, steps=10, size=16)
+    dataset = HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=1, img_size=28, return_uint8=True)
+    float_dataset = HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=1, img_size=28, return_uint8=False)
+
+    # Open the HDF5 handle in the parent first to verify workers and pickling stay safe afterwards.
+    sample = dataset[0]
+    assert sample["pixels"].dtype == torch.uint8
+    assert sample["pixels"].shape == (4, 3, 16, 16)
+    unpickled_ds = pickle.loads(pickle.dumps(dataset))
+    assert torch.equal(unpickled_ds[0]["pixels"], sample["pixels"])
+
+    model = _model().eval()
+    config = {**_frozen_args(), "frameskip": 1, "encoder_module": (), "dinov2_model": "dinov2_vits14"}
+    key = frozen_cache_key(model, {"path": str(path)}, None, len(dataset), dataset.num_steps, config)
+    cache = tmp_path / "cache"
+    build_frozen_feature_cache(model, dataset, cache, key, batch_size=8, num_workers=2)
+
+    metadata = json.loads((cache / "metadata.json").read_text())
+    assert metadata["layout"] == "frames"
+    assert metadata["shape"][0] < len(dataset) * dataset.num_steps
+    assert list(cache.glob("*.tmp")) == []
+
+    wrapped = FrozenFeatureDataset(dataset, cache, key)
+    payload = pickle.dumps(wrapped)
+    assert len(payload) < wrapped.features.nbytes
+    assert torch.equal(pickle.loads(payload)[0]["features"], wrapped[0]["features"])
+
+    loader = DataLoader(wrapped, batch_size=8, shuffle=False, num_workers=2)
+    offset = 0
+    for batch in loader:
+        assert batch["pixels"].dtype == torch.uint8
+        online_uint8 = model.frozen_encoder_readout(gpu_normalize_pixels(batch["pixels"], img_size=28))
+        torch.testing.assert_close(batch["features"], online_uint8, atol=1e-6, rtol=0)
+        float_pixels = torch.stack([float_dataset[i]["pixels"] for i in range(offset, offset + batch["pixels"].size(0))])
+        online_float = model.frozen_encoder_readout(float_pixels)
+        torch.testing.assert_close(batch["features"], online_float, atol=1e-5, rtol=0)
+        offset += batch["pixels"].size(0)
+    assert offset == len(dataset)
+
+    # Short train_wm run forcing return_uint8=True on real HDF5 with num_workers=2 matches online.
+    train_wm = _load_recipe("train_wm")
+    seen_uint8: list[bool] = []
+
+    def _uint8_hdf5(*args, **kwargs):
+        kwargs["return_uint8"] = True
+        ds = HDF5TrajectoryDataset(*args, **kwargs)
+        seen_uint8.append(ds.return_uint8)
+        return ds
+
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _uint8_hdf5)
+    common = [
+        "--data", path, "--frameskip", "1", "--num-workers", "2", "--val-fraction", "0.2",
+        "--frozen-eyes", "--state-dim", "16", "--frozen-adapter-hidden", "32",
+        "--predictor-head", "linear", "--rollout-steps", "2",
+        "--epochs", "2", "--batch-size", "8",
+    ]  # fmt: skip
+    _train(monkeypatch, train_wm, *common, "--save-dir", str(tmp_path / "online"))
+    train_cache = tmp_path / "train_cache"
+    _train(
+        monkeypatch, train_wm, *common, "--frozen-cache-dir", str(train_cache),
+        "--save-dir", str(tmp_path / "cached"),
+    )  # fmt: skip
+    assert seen_uint8 and all(seen_uint8)
+    assert list(train_cache.glob("*.tmp")) == []
+    online_ckpt = torch.load(tmp_path / "online" / "epoch_02.pt", map_location="cpu")
+    cached_ckpt = torch.load(tmp_path / "cached" / "epoch_02.pt", map_location="cpu")
+    assert cached_ckpt["args"]["num_workers"] == 2
+    for name, value in online_ckpt["model"].items():
+        torch.testing.assert_close(cached_ckpt["model"][name], value, atol=1e-5, rtol=0, msg=name)
+
+
+def test_frozen_eyes_resume_uses_checkpoint_encoder_and_refuses_stale_cache(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    train_wm = _load_recipe("train_wm")
+    path = _toy_h5(tmp_path / "resume.h5", episodes=6, steps=10, size=28)
+    common = [
+        "--data", path, "--frameskip", "1",
+        "--frozen-eyes", "--state-dim", "16", "--frozen-adapter-hidden", "32",
+        "--predictor-head", "linear", "--rollout-steps", "2",
+        "--epochs", "2", "--batch-size", "8",
+    ]  # fmt: skip
+    fresh_cache = tmp_path / "fresh_cache"
+    _train(
+        monkeypatch, train_wm, *common, "--frozen-cache-dir", str(fresh_cache),
+        "--save-dir", str(tmp_path / "fresh"),
+    )  # fmt: skip
+    fresh_meta = json.loads((fresh_cache / "metadata.json").read_text())
+
+    # Simulate resuming a checkpoint whose frozen encoder differs from a fresh --seed 0 init.
+    ckpt_path = tmp_path / "nonfresh_epoch_01.pt"
+    ckpt = torch.load(tmp_path / "fresh" / "epoch_01.pt", map_location="cpu")
+    for key, tensor in ckpt["model"].items():
+        if key.startswith("encoder.") and tensor.is_floating_point():
+            ckpt["model"][key] = tensor + 0.25
+    torch.save(ckpt, ckpt_path)
+
+    # Reusing the fresh-encoder cache must be refused with a clear encoder-weight mismatch error.
+    with pytest.raises(ValueError, match=r"different dataset, split, encoder, or readout.*encoder_weights"):
+        _train(
+            monkeypatch, train_wm, *common, "--resume", str(ckpt_path),
+            "--frozen-cache-dir", str(fresh_cache), "--save-dir", str(tmp_path / "stale_resume"),
+        )  # fmt: skip
+
+    # Building into a new cache dir uses the resumed checkpoint's encoder and matches online resume.
+    resumed_cache = tmp_path / "resumed_cache"
+    _train(
+        monkeypatch, train_wm, *common, "--resume", str(ckpt_path),
+        "--save-dir", str(tmp_path / "resumed_online"),
+    )  # fmt: skip
+    _train(
+        monkeypatch, train_wm, *common, "--resume", str(ckpt_path),
+        "--frozen-cache-dir", str(resumed_cache), "--save-dir", str(tmp_path / "resumed_cached"),
+    )  # fmt: skip
+    resumed_meta = json.loads((resumed_cache / "metadata.json").read_text())
+    assert resumed_meta["key"]["encoder_weights"] != fresh_meta["key"]["encoder_weights"]
+
+    fresh_end = torch.load(tmp_path / "fresh" / "epoch_02.pt", map_location="cpu")["model"]
+    resumed_online = torch.load(tmp_path / "resumed_online" / "epoch_02.pt", map_location="cpu")["model"]
+    resumed_cached = torch.load(tmp_path / "resumed_cached" / "epoch_02.pt", map_location="cpu")["model"]
+    for name, value in resumed_online.items():
+        torch.testing.assert_close(resumed_cached[name], value, atol=1e-5, rtol=0, msg=name)
+    assert not torch.allclose(resumed_cached["projector.linear.weight"], fresh_end["projector.linear.weight"])
+
+    # A second resume against the checkpoint-encoder cache reuses it without rebuilding.
+    stat_before = (resumed_cache / "features.npy").stat()
+    _train(
+        monkeypatch, train_wm, *common, "--resume", str(ckpt_path),
+        "--frozen-cache-dir", str(resumed_cache), "--save-dir", str(tmp_path / "resumed_cached_again"),
+    )  # fmt: skip
+    stat_after = (resumed_cache / "features.npy").stat()
+    assert (stat_before.st_ino, stat_before.st_mtime_ns) == (stat_after.st_ino, stat_after.st_mtime_ns)
+    resumed_again = torch.load(tmp_path / "resumed_cached_again" / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(resumed_cached[k], resumed_again[k]) for k in resumed_cached)
+
+
+@pytest.mark.parametrize("layout", ["frames", "windows"])
+def test_frozen_eyes_cache_atomic_rename_and_partial_cleanup(monkeypatch, tmp_path, layout):
+    if layout == "frames":
+        pytest.importorskip("h5py")
+        pytest.importorskip("hdf5plugin")
+        from cleanjepa.data import HDF5TrajectoryDataset
+
+        path = _toy_h5(tmp_path / "atomic.h5", episodes=4, steps=10, size=28)
+        dataset = HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=1, img_size=28)
+    else:
+        path = _placeholder_data(tmp_path)
+        dataset = _NormalizedDataset(path, num_steps=4, frameskip=1, img_size=28, return_uint8=False)
+
+    model = _model().eval()
+    config = {**_frozen_args(), "frameskip": 1, "encoder_module": (), "dinov2_model": "dinov2_vits14"}
+    key = frozen_cache_key(model, {"path": str(path)}, None, len(dataset), 4, config)
+    cache = tmp_path / f"cache_{layout}"
+
+    # 1. Mid-build failure removes all .tmp files and commits no final files.
+    orig_readout = model.frozen_encoder_readout
+    calls = 0
+
+    def _failing_readout(pixels):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected mid-build failure")
+        return orig_readout(pixels)
+
+    monkeypatch.setattr(model, "frozen_encoder_readout", _failing_readout)
+    with pytest.raises(RuntimeError, match="injected mid-build failure"):
+        build_frozen_feature_cache(model, dataset, cache, key, batch_size=4)
+    assert list(cache.glob("*.tmp")) == []
+    assert not (cache / "features.npy").exists()
+    assert not (cache / "window_frames.npy").exists()
+    assert not (cache / "metadata.json").exists()
+    with pytest.raises(ValueError, match="no frozen-feature cache"):
+        FrozenFeatureDataset(dataset, cache, key)
+
+    # 2. Failure right before committing metadata.json cleans up metadata.json.tmp and leaves no valid cache.
+    monkeypatch.setattr(model, "frozen_encoder_readout", orig_readout)
+    orig_replace = os.replace
+
+    def _failing_metadata_replace(src, dst):
+        if Path(dst).name == "metadata.json":
+            raise OSError("injected metadata commit failure")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _failing_metadata_replace)
+    with pytest.raises(OSError, match="injected metadata commit failure"):
+        build_frozen_feature_cache(model, dataset, cache, key, batch_size=4)
+    assert list(cache.glob("*.tmp")) == []
+    assert not (cache / "metadata.json").exists()
+    with pytest.raises(ValueError, match="no frozen-feature cache"):
+        FrozenFeatureDataset(dataset, cache, key)
+
+    # 3. Subsequent clean build recovers and matches online readouts.
+    monkeypatch.setattr(os, "replace", orig_replace)
+    build_frozen_feature_cache(model, dataset, cache, key, batch_size=4)
+    assert list(cache.glob("*.tmp")) == []
+    wrapped = FrozenFeatureDataset(dataset, cache, key)
+    expected = model.frozen_encoder_readout(dataset[0]["pixels"].unsqueeze(0))[0]
+    torch.testing.assert_close(wrapped[0]["features"], expected, atol=1e-6, rtol=0)
+
+    # 4. A frame cache missing window_frames.npy is treated as partial and rebuilt cleanly.
+    if layout == "frames":
+        (cache / "window_frames.npy").unlink()
+        with pytest.raises(ValueError, match="no frozen-feature cache"):
+            FrozenFeatureDataset(dataset, cache, key)
+        build_frozen_feature_cache(model, dataset, cache, key, batch_size=4)
+        assert (cache / "window_frames.npy").is_file()
+        assert list(cache.glob("*.tmp")) == []
+        rebuilt = FrozenFeatureDataset(dataset, cache, key)
+        torch.testing.assert_close(rebuilt[0]["features"], expected, atol=1e-6, rtol=0)
