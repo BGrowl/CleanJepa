@@ -429,13 +429,8 @@ def test_dino_wm_commands_keep_raw_patches(monkeypatch):
 DSREG_FAST = ["--dsreg", "--dsreg-k", "8", "--dsreg-refit", "64", "--dsreg-refit-steps", "20", "--dsreg-refit-restarts", "2"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
-@pytest.mark.parametrize(
-    "extra", [[], DSREG_FAST, ["--preset", "splitjepa", "--split-pair-bins", "25"]], ids=["lewm", "dsreg", "splitjepa"]
-)
-def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
-    # With --dsreg the parameter check below also covers the rotation head, which every rank updates
-    # outside DDP from the same gathered batch; --splitjepa adds each rank's matched frames.
+def _run_ddp_train_wm(extra_args: list[str], timeout: int = 600) -> subprocess.CompletedProcess[str]:
+    """Launch `recipes/train_wm.py` across 2 CPU gloo ranks, handling macOS loopback rendezvous."""
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
     if sys.platform == "darwin":
@@ -451,10 +446,23 @@ def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
         rdzv_args = ["--master_addr=127.0.0.1", f"--master_port={port}"]
     else:
         rdzv_args = ["--standalone"]
-    cmd = [sys.executable, "-m", "torch.distributed.run", *rdzv_args, "--nproc_per_node=2",
-           str(root / "recipes" / "train_wm.py"), *_toy_args(tmp_path), *TINY_TRAIN_ARGS, "--batch-size", "16",
-           "--epochs", "2", "--save-dir", str(tmp_path), *extra]  # fmt: skip
-    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    cmd = [
+        sys.executable, "-m", "torch.distributed.run", *rdzv_args, "--nproc_per_node=2",
+        str(root / "recipes" / "train_wm.py"), *extra_args,
+    ]  # fmt: skip
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
+@pytest.mark.parametrize(
+    "extra", [[], DSREG_FAST, ["--preset", "splitjepa", "--split-pair-bins", "25"]], ids=["lewm", "dsreg", "splitjepa"]
+)
+def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
+    # With --dsreg the parameter check below also covers the rotation head, which every rank updates
+    # outside DDP from the same gathered batch; --splitjepa adds each rank's matched frames.
+    result = _run_ddp_train_wm(
+        [*_toy_args(tmp_path), *TINY_TRAIN_ARGS, "--batch-size", "16", "--epochs", "2", "--save-dir", str(tmp_path), *extra]
+    )
     assert result.returncode == 0, result.stderr[-3000:]
     assert "parameters identical on all 2 ranks" in result.stdout
     ckpt = torch.load(tmp_path / "epoch_02.pt", map_location="cpu")
@@ -462,6 +470,73 @@ def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
     assert ckpt["steps_per_epoch"] == 256 // 16  # Each rank takes 8 samples per step from its half.
     rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
     assert len({(r["epoch"], r["step"], tuple(sorted(r))) for r in rows}) == len(rows)  # Only rank 0 logs.
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
+def test_train_wm_ddp_frozen_cache_two_cpu_ranks(tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    data_args = _toy_args(tmp_path / "data", episodes=24, steps=6, size=28)
+    common = [
+        *data_args, *TINY_TRAIN_ARGS,
+        "--frozen-eyes", "--state-dim", "16", "--frozen-adapter-hidden", "32",
+        "--predictor-head", "linear", "--rollout-steps", "2",
+        "--batch-size", "16", "--epochs", "2",
+    ]  # fmt: skip
+
+    online_dir = tmp_path / "online"
+    online_res = _run_ddp_train_wm([*common, "--save-dir", str(online_dir)])
+    assert online_res.returncode == 0, online_res.stderr[-3000:]
+    assert "parameters identical on all 2 ranks" in online_res.stdout
+
+    cache_dir = tmp_path / "cache"
+    cached_dir = tmp_path / "cached"
+    cached_res = _run_ddp_train_wm([*common, "--frozen-cache-dir", str(cache_dir), "--save-dir", str(cached_dir)])
+    assert cached_res.returncode == 0, cached_res.stderr[-3000:]
+    assert "parameters identical on all 2 ranks" in cached_res.stdout
+    # Rank 0 builds the cache once before the barrier; rank 1 waits and loads it without rebuilding.
+    assert cached_res.stdout.count("[CleanJepa] built frozen-feature cache") == 1
+    assert list(cache_dir.glob("*.tmp")) == []
+    metadata = json.loads((cache_dir / "metadata.json").read_text())
+    assert metadata["layout"] == "frames"
+    assert (cache_dir / "features.npy").is_file() and (cache_dir / "window_frames.npy").is_file()
+    assert metadata["shape"][0] < metadata["window_count"] * metadata["steps"]
+
+    online_ckpt = torch.load(online_dir / "epoch_02.pt", map_location="cpu")
+    cached_ckpt = torch.load(cached_dir / "epoch_02.pt", map_location="cpu")
+    assert cached_ckpt["provenance"]["world_size"] == 2
+    assert cached_ckpt["steps_per_epoch"] == online_ckpt["steps_per_epoch"]
+    for name, value in online_ckpt["model"].items():
+        torch.testing.assert_close(cached_ckpt["model"][name], value, atol=1e-5, rtol=0, msg=name)
+
+    online_rows = [json.loads(line) for line in (online_dir / "metrics.jsonl").read_text().splitlines()]
+    cached_rows = [json.loads(line) for line in (cached_dir / "metrics.jsonl").read_text().splitlines()]
+    assert len({(r["epoch"], r["step"], tuple(sorted(r))) for r in cached_rows}) == len(cached_rows)
+    assert len(cached_rows) == len(online_rows)
+    for online_row, cached_row in zip(online_rows, cached_rows, strict=True):
+        assert set(cached_row) == set(online_row)
+        for key, value in online_row.items():
+            if key == "epoch_time_s":
+                continue
+            if isinstance(value, float):
+                assert math.isclose(cached_row[key], value, rel_tol=1e-4, abs_tol=1e-4), (key, cached_row, online_row)
+            else:
+                assert cached_row[key] == value
+
+    # A resumed two-rank run reuses the existing cache with zero rebuilds and matches bit-for-bit.
+    stat_before = (cache_dir / "features.npy").stat()
+    resumed_dir = tmp_path / "resumed"
+    resumed_res = _run_ddp_train_wm([
+        *common, "--frozen-cache-dir", str(cache_dir),
+        "--resume", str(cached_dir / "epoch_01.pt"), "--save-dir", str(resumed_dir),
+    ])  # fmt: skip
+    assert resumed_res.returncode == 0, resumed_res.stderr[-3000:]
+    assert "parameters identical on all 2 ranks" in resumed_res.stdout
+    assert resumed_res.stdout.count("[CleanJepa] built frozen-feature cache") == 0
+    stat_after = (cache_dir / "features.npy").stat()
+    assert (stat_before.st_ino, stat_before.st_mtime_ns) == (stat_after.st_ino, stat_after.st_mtime_ns)
+    resumed_ckpt = torch.load(resumed_dir / "epoch_02.pt", map_location="cpu")
+    assert all(torch.equal(cached_ckpt["model"][k], resumed_ckpt["model"][k]) for k in cached_ckpt["model"])
 
 
 class _Windows(torch.utils.data.Dataset):
