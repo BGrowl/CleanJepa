@@ -135,6 +135,7 @@ opt.step()
 cleanjepa/   models, masking, optim, regularizers, systems, planners, data, hub, probes, retrieval
 configs/     YAML presets for Image, Video, Multimodal, and World-Model JEPA
 recipes/     Explicit training, probing, retrieval, world-model, planning, and benchmark scripts
+examples/    Self-contained fun showcases built with CleanJepa (e.g. Microduck slippery-ice JEPA)
 tests/       Fast CPU tests, one file per area
 ```
 

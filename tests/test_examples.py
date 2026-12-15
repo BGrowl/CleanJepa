@@ -1,0 +1,131 @@
+"""CPU known-answer tests for CleanJepa example scripts."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import torch
+
+EXAMPLE_PATH = Path(__file__).resolve().parent.parent / "examples" / "microduck_ice_jepa.py"
+
+
+def _load_example_module():
+    spec = importlib.util.spec_from_file_location("microduck_ice_jepa", EXAMPLE_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_proprio_jepa_trains_with_sigreg_and_sadl() -> None:
+    """CleanJepa proprioceptive world model trains cleanly on synthetic trajectories."""
+    mod = _load_example_module()
+    torch.manual_seed(0)
+
+    # Synthetic linear-dynamics proprioception: o_{t+1} = 0.85 * o_t + A @ a_t + noise
+    n_envs, seq_len, obs_dim, act_dim = 16, 20, 12, 4
+    proj = torch.randn(act_dim, obs_dim) * 0.3
+    obs = torch.zeros(n_envs, seq_len, obs_dim)
+    act = torch.randn(n_envs, seq_len, act_dim) * 0.5
+    obs[:, 0] = torch.randn(n_envs, obs_dim)
+    for t in range(seq_len - 1):
+        obs[:, t + 1] = 0.85 * obs[:, t] + act[:, t] @ proj + 0.02 * torch.randn(n_envs, obs_dim)
+
+    wm, obs_mean, obs_std, metrics = mod.train_proprio_jepa(
+        obs,
+        act,
+        device=torch.device("cpu"),
+        embed_dim=16,
+        history_size=4,
+        total_steps=25,
+        batch_size=32,
+        log_every=0,
+    )
+    assert obs_mean.shape == (obs_dim,)
+    assert obs_std.shape == (obs_dim,)
+    assert metrics["loss"] == metrics["loss"]  # finite
+    assert metrics["eff_rank"] > 2.0
+    assert metrics["emb_min_std"] > 0.05
+    assert wm.embed_dim == 16 and wm.history_size == 4
+
+
+def test_zero_harm_surprise_gate_and_zero_init_policy() -> None:
+    """Surprise gate is strictly 0 below lo, linear in [lo, hi], and policy init outputs 0."""
+    mod = _load_example_module()
+    s = torch.tensor([0.0, 0.5, 0.90, 1.075, 1.25, 3.0])
+    gate = mod.JEPAResidualPolicy.surprise_gate(s, lo=0.90, hi=1.25)
+    expected = torch.tensor([0.0, 0.0, 0.0, 0.5, 1.0, 1.0])
+    torch.testing.assert_close(gate, expected, atol=1e-6, rtol=0.0)
+
+    policy = mod.JEPAResidualPolicy(obs_dim=12, embed_dim=16, num_leg_joints=10, hidden_dim=32)
+    feat = torch.randn(5, 12 + 2 * 16 + 2)
+    mean, std, val = policy(feat)
+    torch.testing.assert_close(mean, torch.zeros(5, 10), atol=0.0, rtol=0.0)
+    assert std.shape == (5, 10) and (std > 0).all()
+    assert val.shape == (5,)
+
+
+def test_streaming_sidecar_warmup_exact_surprise_and_reset() -> None:
+    """ProprioJEPASidecar outputs exact zero during H warmup steps and exact ||z - z_hat|| / tau99 after."""
+    mod = _load_example_module()
+    torch.manual_seed(1)
+    obs_dim, act_dim, embed_dim, history_size = 10, 4, 8, 3
+    wm = mod.build_proprio_world_model(
+        obs_dim=obs_dim,
+        action_dim=act_dim,
+        enc_dim=16,
+        enc_hidden=16,
+        embed_dim=embed_dim,
+        history_size=history_size,
+        predictor_depth=1,
+        predictor_heads=2,
+        predictor_dim_head=8,
+        predictor_mlp_dim=16,
+        projector_hidden_dim=16,
+    ).eval()
+
+    tau99 = 2.0
+    sidecar = mod.ProprioJEPASidecar(
+        wm,
+        obs_mean=torch.zeros(obs_dim),
+        obs_std=torch.ones(obs_dim),
+        tau99=tau99,
+        num_envs=2,
+        action_dim=act_dim,
+        ema_alpha=0.5,
+    )
+
+    for _step in range(history_size):
+        o = torch.randn(2, obs_dim)
+        _, z_cur, err_vec, s_cur, s_ema = sidecar.observe(o)
+        torch.testing.assert_close(err_vec, torch.zeros_like(err_vec))
+        torch.testing.assert_close(s_cur, torch.zeros(2))
+        torch.testing.assert_close(s_ema, torch.zeros(2))
+        sidecar.push(z_cur, torch.randn(2, act_dim))
+
+    # Next tick (step == history_size): compare against manual world-model prediction
+    o_next = torch.randn(2, obs_dim)
+    _, z_cur, err_vec, s_cur, s_ema = sidecar.observe(o_next)
+    with torch.no_grad():
+        z_pred_ref = wm.predict(sidecar.z_hist, wm.encode_actions(sidecar.a_hist))[:, -1]
+    expected_err = z_cur - z_pred_ref
+    expected_s = expected_err.norm(dim=-1) / tau99
+    torch.testing.assert_close(err_vec, expected_err, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(s_cur, expected_s, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(s_ema, 0.5 * expected_s, atol=1e-6, rtol=1e-6)
+
+    # Partial reset clears only env 0
+    sidecar.reset(torch.tensor([0]))
+    assert sidecar.step_count.tolist() == [0, history_size]
+    assert sidecar.surprise_ema[0].item() == 0.0
+    assert sidecar.surprise_ema[1].item() == s_ema[1].item()
+
+
+def test_example_cli_parser() -> None:
+    """CLI parses all four subcommands cleanly."""
+    mod = _load_example_module()
+    parser = mod.build_parser()
+    for sub in ("train-jepa", "train-adapter", "eval", "render"):
+        args = parser.parse_args([sub, "--microduck-rl", "/tmp/microduck_rl"])
+        assert args.cmd == sub
