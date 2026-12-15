@@ -43,11 +43,6 @@ CleanJepa builds **image, video, and multimodal JEPAs** alongside **action-condi
   <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/demo.avif" width="100%" alt="Microduck kicking a ball on ice, PushT, and OGBench Cube" />
 </p>
 
-<sub>Left: Microduck on ice with a CleanJepa proprioceptive JEPA sidecar (trained by the commands below).
-Middle and right: LeWM latent planning on PushT and OGBench Cube (`configs/wm_lewm.yaml`,
-`recipes/eval_plan.py`), shown with checkpoints trained by the official LeWM code. All three are
-rendered offline in Blender from recorded rollouts.</sub>
-
 Train the Microduck ice sidecar (needs [uv](https://docs.astral.sh/uv/) and one CUDA GPU):
 
 ```bash
@@ -62,13 +57,6 @@ git clone https://github.com/pollen-robotics/microduck_rl.git ../microduck_rl &&
 ../microduck_rl/.venv/bin/python examples/microduck_ice/microduck_ice_jepa.py train-jepa --microduck-rl ../microduck_rl \
     && ../microduck_rl/.venv/bin/python examples/microduck_ice/microduck_ice_soccer.py train-soccer --microduck-rl ../microduck_rl
 ```
-
-`eval` and `render` compare against the stock policy; see
-[`examples/microduck_ice/`](https://github.com/HappyFox001/CleanJepa/tree/main/examples/microduck_ice).
-Image, video, and multimodal JEPAs and world models train with `recipes/` and the presets in `configs/`,
-e.g. `python recipes/train_wm.py --config configs/wm_lewm.yaml --data /path/to/pusht_c1.h5`.
-
-Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`, `[fp8]`, `[logging]`. Multi-GPU runs use `torchrun`.
 
 ## Methods
 
