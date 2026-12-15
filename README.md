@@ -150,3 +150,7 @@ tests/       Fast CPU tests, one file per area
   year   = {2026}
 }
 ```
+
+## Friendly Links
+
+- [LINUX DO](https://linux.do/)
