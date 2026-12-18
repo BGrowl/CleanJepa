@@ -127,7 +127,8 @@ def _encoder_weights_digest(encoder: torch.nn.Module) -> str:
     for name, tensor in (*encoder.named_parameters(), *encoder.named_buffers()):
         cpu = tensor.detach().cpu().contiguous()
         if cpu.dtype == torch.bfloat16:
-            arr = cpu.view(torch.uint16).numpy()
+            # PyTorch 2.1 predates torch.uint16; int16 preserves the exact 16-bit representation.
+            arr = cpu.view(torch.int16).numpy()
             dtype_str = "bfloat16"
         else:
             arr = cpu.numpy()
